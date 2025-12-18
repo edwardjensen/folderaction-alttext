@@ -1,0 +1,369 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AMApplicationBuild</key>
+	<string>523</string>
+	<key>AMApplicationVersion</key>
+	<string>2.10</string>
+	<key>AMDocumentVersion</key>
+	<string>2</string>
+	<key>actions</key>
+	<array>
+		<dict>
+			<key>action</key>
+			<dict>
+				<key>AMAccepts</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Optional</key>
+					<true/>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>AMActionVersion</key>
+				<string>2.0.3</string>
+				<key>AMApplication</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>AMCategory</key>
+				<string>AMCategoryUtilities</string>
+				<key>AMIconName</key>
+				<string>Automator</string>
+				<key>AMName</key>
+				<string>Run Shell Script</string>
+				<key>AMParameterProperties</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<dict/>
+					<key>CheckedForUserDefaultShell</key>
+					<dict/>
+					<key>inputMethod</key>
+					<dict/>
+					<key>shell</key>
+					<dict/>
+					<key>source</key>
+					<dict/>
+				</dict>
+				<key>AMProvides</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>ActionBundlePath</key>
+				<string>/System/Library/Automator/Run Shell Script.action</string>
+				<key>ActionName</key>
+				<string>Run Shell Script</string>
+				<key>ActionParameters</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<string>#!/bin/bash
+
+# Add Homebrew paths for jq and op
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+# Configuration
+readonly OP_SECRET_REF="op://Private/OpenRouter API Key/password"
+readonly API_ENDPOINT="https://openrouter.ai/api/v1/chat/completions"
+readonly MODEL="anthropic/claude-sonnet-4.5"
+readonly SUPPORTED_EXTENSIONS="jpg|jpeg|png|heic|webp|gif"
+readonly ALT_TEXT_PROMPT="You write alt text for any image pasted in by the user. Alt text is always presented on a single line so it can be used easily in Markdown images. All text on the image (for screenshots etc) must be exactly included. A short note describing the nature of the image itself should go first. Any quotation marks or other punctuation needs to be cancelled out."
+
+declare -a TEMP_FILES=()
+
+log_message() {
+    local level="$1"
+    local message="$2"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $message" &gt;&amp;2
+}
+
+show_notification() {
+    local title="$1"
+    local message="$2"
+    osascript -e "display notification \"$message\" with title \"Alt Text Generator\" subtitle \"$title\""
+}
+
+cleanup() {
+    if [[ ${#TEMP_FILES[@]} -gt 0 ]]; then
+        for temp_file in "${TEMP_FILES[@]}"; do
+            [[ -f "$temp_file" ]] &amp;&amp; rm -f "$temp_file"
+        done
+    fi
+}
+
+get_api_key() {
+    local api_key
+    api_key=$(op read "$OP_SECRET_REF" 2&gt;/dev/null) || true
+    if [[ -z "$api_key" ]]; then
+        show_notification "Error" "API key not found in 1Password"
+        exit 1
+    fi
+    echo "$api_key"
+}
+
+get_mime_type() {
+    local extension
+    extension=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+    case "$extension" in
+        jpg|jpeg) echo "image/jpeg" ;;
+        png)      echo "image/png" ;;
+        gif)      echo "image/gif" ;;
+        webp)     echo "image/webp" ;;
+        heic)     echo "image/jpeg" ;;
+        *)        echo "" ;;
+    esac
+}
+
+convert_heic() {
+    local input_file="$1"
+    local temp_file="${TMPDIR:-/tmp}/alttext_$$_$(basename "${input_file%.*}").jpg"
+    if ! sips -s format jpeg "$input_file" --out "$temp_file" &gt;/dev/null 2&gt;&amp;1; then
+        return 1
+    fi
+    TEMP_FILES+=("$temp_file")
+    echo "$temp_file"
+}
+
+call_api() {
+    local image_file="$1"
+    local mime_type="$2"
+    local api_key="$3"
+    # Build JSON payload using jq with --rawfile to avoid argument length limits
+    # Then pipe to curl via stdin to avoid Argument list too long error
+    jq -n \
+        --arg model "$MODEL" \
+        --arg prompt "$ALT_TEXT_PROMPT" \
+        --arg mime "$mime_type" \
+        --rawfile image &lt;(base64 -i "$image_file" | tr -d '\n') \
+        '{
+            model: $model,
+            messages: [{
+                role: "user",
+                content: [
+                    {type: "text", text: $prompt},
+                    {type: "image_url", image_url: {url: ("data:" + $mime + ";base64," + $image)}}
+                ]
+            }],
+            max_tokens: 1024
+        }' | curl -s -X POST "$API_ENDPOINT" \
+        -H "Authorization: Bearer $api_key" \
+        -H "Content-Type: application/json" \
+        -H "HTTP-Referer: https://github.com/user/folderaction-alttext" \
+        -H "X-Title: Alt Text Generator" \
+        -d @-
+}
+
+parse_response() {
+    local response="$1"
+    # Check if response is valid JSON first
+    if ! echo "$response" | jq -e . &gt;/dev/null 2&gt;&amp;1; then
+        echo "Error: Invalid JSON response: $response"
+        return 1
+    fi
+    # Check for API error
+    if echo "$response" | jq -e '.error' &gt;/dev/null 2&gt;&amp;1; then
+        echo "Error: $(echo "$response" | jq -r '.error.message // .error')"
+        return 1
+    fi
+    local alt_text
+    alt_text=$(echo "$response" | jq -r '.choices[0].message.content // empty')
+    if [[ -z "$alt_text" ]]; then
+        echo "Error: Empty response. Raw: $response"
+        return 1
+    fi
+    echo "$alt_text"
+}
+
+process_image() {
+    local input_file="$1"
+    local api_key="$2"
+    [[ ! -f "$input_file" ]] &amp;&amp; return 1
+    local dir_path filename extension
+    dir_path=$(dirname "$input_file")
+    filename=$(basename "$input_file")
+    extension="${filename##*.}"
+    extension=$(echo "$extension" | tr '[:upper:]' '[:lower:]')
+    [[ ! "$extension" =~ ^($SUPPORTED_EXTENSIONS)$ ]] &amp;&amp; return 0
+    local process_file="$input_file"
+    if [[ "$extension" == "heic" ]]; then
+        process_file=$(convert_heic "$input_file") || return 1
+    fi
+    local mime_type response alt_text
+    mime_type=$(get_mime_type "$extension")
+    response=$(call_api "$process_file" "$mime_type" "$api_key")
+    if ! alt_text=$(parse_response "$response"); then
+        echo "$alt_text" &gt; "${dir_path}/${filename%.*}_alttext.txt"
+        return 1
+    fi
+    echo "$alt_text" &gt; "${dir_path}/${filename%.*}_alttext.txt"
+}
+
+# Main
+if ! command -v jq &amp;&gt;/dev/null; then
+    show_notification "Error" "jq is required. Install with: brew install jq"
+    exit 1
+fi
+if ! command -v op &amp;&gt;/dev/null; then
+    show_notification "Error" "1Password CLI required"
+    exit 1
+fi
+[[ $# -eq 0 ]] &amp;&amp; exit 1
+api_key=$(get_api_key)
+trap cleanup EXIT
+success_count=0
+error_count=0
+for file in "$@"; do
+    if process_image "$file" "$api_key"; then
+        ((success_count++)) || true
+    else
+        ((error_count++)) || true
+    fi
+done
+if [[ $error_count -eq 0 ]]; then
+    show_notification "Complete" "Generated alt text for $success_count image(s)"
+else
+    show_notification "Partial Complete" "$success_count succeeded, $error_count failed"
+fi</string>
+					<key>CheckedForUserDefaultShell</key>
+					<true/>
+					<key>inputMethod</key>
+					<integer>1</integer>
+					<key>shell</key>
+					<string>/bin/bash</string>
+					<key>source</key>
+					<string></string>
+				</dict>
+				<key>BundleIdentifier</key>
+				<string>com.apple.RunShellScript</string>
+				<key>CFBundleVersion</key>
+				<string>2.0.3</string>
+				<key>CanShowSelectedItemsWhenRun</key>
+				<false/>
+				<key>CanShowWhenRun</key>
+				<true/>
+				<key>Category</key>
+				<array>
+					<string>AMCategoryUtilities</string>
+				</array>
+				<key>Class Name</key>
+				<string>RunShellScriptAction</string>
+				<key>InputUUID</key>
+				<string>835E9B6B-4F68-4FA4-8D44-E4B3B9C0C0D5</string>
+				<key>Keywords</key>
+				<array>
+					<string>Shell</string>
+					<string>Script</string>
+					<string>Command</string>
+					<string>Run</string>
+					<string>Unix</string>
+				</array>
+				<key>OutputUUID</key>
+				<string>2E3F9B6B-5F68-4FA4-9D44-F5C4C0D1D1E6</string>
+				<key>UUID</key>
+				<string>1A2B3C4D-5E6F-7A8B-9C0D-E1F2A3B4C5D6</string>
+				<key>UnlocalizedApplications</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>arguments</key>
+				<dict>
+					<key>0</key>
+					<dict>
+						<key>default value</key>
+						<integer>0</integer>
+						<key>name</key>
+						<string>inputMethod</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>0</string>
+					</dict>
+					<key>1</key>
+					<dict>
+						<key>default value</key>
+						<string></string>
+						<key>name</key>
+						<string>source</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>1</string>
+					</dict>
+					<key>2</key>
+					<dict>
+						<key>default value</key>
+						<false/>
+						<key>name</key>
+						<string>CheckedForUserDefaultShell</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>2</string>
+					</dict>
+					<key>3</key>
+					<dict>
+						<key>default value</key>
+						<string></string>
+						<key>name</key>
+						<string>COMMAND_STRING</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>3</string>
+					</dict>
+					<key>4</key>
+					<dict>
+						<key>default value</key>
+						<string>/bin/sh</string>
+						<key>name</key>
+						<string>shell</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>4</string>
+					</dict>
+				</dict>
+				<key>isViewVisible</key>
+				<integer>1</integer>
+				<key>location</key>
+				<string>529.000000:253.000000</string>
+				<key>nibPath</key>
+				<string>/System/Library/Automator/Run Shell Script.action/Contents/Resources/Base.lproj/main.nib</string>
+			</dict>
+			<key>isViewVisible</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>connectors</key>
+	<dict/>
+	<key>workflowMetaData</key>
+	<dict>
+		<key>workflowTypeIdentifier</key>
+		<string>com.apple.Automator.servicesMenu</string>
+		<key>serviceInputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject.image</string>
+		<key>serviceApplicationBundleID</key>
+		<string>com.apple.finder</string>
+		<key>serviceApplicationPath</key>
+		<string>/System/Applications/Finder.app</string>
+	</dict>
+</dict>
+</plist>
